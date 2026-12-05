@@ -12,6 +12,7 @@ void sys_printf(uint8_t level, const char *tag, const char *fmt, ...)
     size_t len;
     char buf[256 + 32];
     int off = 0;
+    int format_len;
     const char *log_tag = (tag != NULL) ? tag : "";
 
     
@@ -31,8 +32,11 @@ void sys_printf(uint8_t level, const char *tag, const char *fmt, ...)
     
     va_list args;
     va_start(args, fmt);
-    vsnprintf(buf + off, sizeof(buf) - off, fmt, args);
+    format_len = vsnprintf(buf + off, sizeof(buf) - off, fmt, args);
     va_end(args);
+    if (level == LOG_WAVE_LEVEL &&
+        (format_len < 0 || (size_t)format_len >= sizeof(buf) - (size_t)off))
+        return;
 	len = strlen(buf);
     RecorderData(buf,len);
 }

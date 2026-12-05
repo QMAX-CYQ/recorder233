@@ -117,12 +117,20 @@ LogTaskHandle = osThreadCreate(osThread(LogTask), NULL);
 
 ## 5. 日志和可选告警怎么用
 
-任务中包含 `log.h`，例如：
+任务中包含 `log.h`。记录文本时调用 `DEBUG_INFO`。
 
 ```c
 DEBUG_INFO("motor_ready=%lu\r\n", (unsigned long)motor_ready);
-/* 需要检查是否入队时，读取 sys_printf() 的返回值。 */
 ```
+
+每次调用 `DEBUG_WAVE` 为指定曲线提交一个采样点。
+
+```c
+/* 采样时间为毫秒，序号按通道递增，例中的角度单位为 0.01 度。 */
+uint8_t status = DEBUG_WAVE(sample_tick_ms, sample_seq, "yaw_actual_cdeg", actual_cdeg);
+```
+
+波形记录的格式为 `WAVE,tick_ms,seq,channel,value`，接口自动添加 CRLF。数值可为整数或浮点数。通道名不能含逗号或换行，同一通道的单位应固定。需要对照两条曲线时，用不同通道名分别记录，可以共用采样时间。波形和普通日志通过同一个 USB 发送队列写入 F405 的日志，返回 `USBD_OK` 表示入队成功。
 
 日志应使用 CRLF 结束一行，发送块边界不等于行边界。默认 10 通道、每 10 ms 一条 INFO，单通道约 100 ms 一条；文件示例：
 

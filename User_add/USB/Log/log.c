@@ -35,6 +35,9 @@ uint8_t sys_printf(uint8_t level, const char *tag, const char *fmt, ...)
     if (format_len < 0) g_log_tx_diag.format_error++;
     else if ((size_t)format_len >= sizeof(buf) - (size_t)off)
         g_log_tx_diag.format_truncated++;
+    if (level == LOG_WAVE_LEVEL &&
+        (format_len < 0 || (size_t)format_len >= sizeof(buf) - (size_t)off))
+        return USBD_FAIL;
     g_log_tx_diag.last_line_bytes = (uint32_t)len;
     if (len > g_log_tx_diag.max_line_bytes) g_log_tx_diag.max_line_bytes = (uint32_t)len;
     tx_tick = osKernelSysTick();
