@@ -17,13 +17,17 @@
 
 当前默认任务先完成 CubeMX 生成的 `MX_USB_HOST_Init()`，然后调用一次 `comm_init()`。后者绑定函数指针并初始化接收后端，全部完成后才置 initialized。通信任务在 initialized 之前不调用后端，可安全等待 USB Host 初始化。USB Host 外设初始化仍归 CubeMX 管理；后端初始化不会重复创建 Host 线程或队列。
 
-`comm_poll()` 由唯一通信任务调用：执行一次 process，再通过 get_status 发布 `comm.status.ready` 和 `comm.status.rx_count`。LED 只依赖这两个字段。USB 的 ready 表示握手完成，rx_count 表示日志数据包数；SPI 的 ready 表示接收 DMA 已启动且没有待恢复错误，rx_count 表示复制到待写缓冲区的数据块数（不是发送端包数）。均不表示落盘条数；两字段不是整体原子快照。
+`comm_poll()` 由唯一通信任务调用：执行一次 process，再通过 get_status 发布 `comm.status.ready` 和 `comm.status.rx_count`。LED 只依赖这两个字段。USB 的 ready 表示握手完成，rx_count 表示握手过滤后包含日志数据的 USB 接收批次数；SPI 的 ready 表示接收 DMA 已启动且没有待恢复错误，rx_count 表示复制到待写缓冲区的数据块数（不是发送端包数）。均不表示落盘条数；两字段不是整体原子快照。
 
 ## USB 后端
 
 `usb_comm.c` 的全部实现仅在 `COMM_INTERFACE == COMM_INTERFACE_USB` 时编译；选择 SPI 或 NONE 时，USB 接收缓冲区、诊断变量、CDC 回调及恢复钩子均不生成，不占用该模块的 SRAM。SPI 后端同样只在选择 SPI 时编译。
 
 `usb_comm.c/h` 从原 `usb_task.c/h` 迁移，提供 `usb_comm_init()`、`usb_comm_process()`、`usb_comm_get_status()`。process 执行一轮接收、时间戳、背压及握手服务，不包含任务循环或延时。USB 超时诊断、受控恢复、Host 线程弱钩子和 CDC 回调仍由 USB 后端维护，原 `g_usb_*`、`g_log_host_*` Watch 变量保持命名。
+
+Full Speed CDC 每次申请接收 256 字节，Host 类驱动连续处理最多四个 64 字节包，遇到短包或零长度包可提前完成。接收回调根据请求长度、类驱动剩余长度和最后一包长度计算实收字节数，再交给握手过滤和逐行时间戳处理。
+
+USB 通信任务等待 FreeRTOS 任务通知。USB 中断唤醒 ST Host 线程，CDC 接收完成回调发布数据状态后通知通信任务，由通信任务格式化、入环并提交下一次接收。USB 链路状态变化、READY 发送完成和记录器释放环缓冲空间时也会发送通知。等待 10 ms 超时后仍会检查握手重试、写卡背压和 USB 恢复。SPI 通信仍每 1 ms 检查 DMA 生产位置。
 
 受控恢复仍在原 Host 线程串行执行；`usb_comm_process()` 仅检测并提交恢复请求。迁移没有更改协议、缓存尺寸、发送 READY 周期或恢复阈值。历史诊断归档可能仍引用旧路径，新源码位于本目录。
 

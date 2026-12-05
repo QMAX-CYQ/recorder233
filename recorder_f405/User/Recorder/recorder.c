@@ -7,6 +7,7 @@
 #include "recorder_inter.h"
 #include "sdio.h"
 #include "led_control.h"
+#include "comm_task.h"
 
 volatile recorder_diag_t g_recorder_diag;
 static volatile uint8_t recorder_log_ready;
@@ -149,6 +150,9 @@ static void SyncToFile(void)
         if (used_size >= PCFILE_WRITE_BUFFER_SIZE)
         {
             lwrb_read(&pcfile_buffer_lwrb, pcfile_write_buffer, PCFILE_WRITE_BUFFER_SIZE);
+#if COMM_INTERFACE == COMM_INTERFACE_USB
+            comm_task_notify();
+#endif
 
             g_recorder_diag.dequeued_bytes += PCFILE_WRITE_BUFFER_SIZE;
             g_recorder_diag.write_attempts++;
@@ -696,6 +700,9 @@ static void CreateNewFile(void)
         return;
     }
     recorder_log_ready = 1U;
+#if COMM_INTERFACE == COMM_INTERFACE_USB
+    comm_task_notify();
+#endif
     pcfile_status.current_index = next_index;
     strcpy((char *)current_filepath, (char *)file_name);
     log_printf("new file created:%s\r\n", file_name);

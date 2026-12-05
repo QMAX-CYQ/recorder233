@@ -9,6 +9,7 @@
 #include "log_rx_timestamp.h"
 #include "recorder_inter.h"
 #include "usb_comm.h"
+#include "comm_task.h"
 #include <string.h>
 #include "log_link_protocol.h"
 
@@ -39,10 +40,12 @@ void USBH_CDC_TransmitCallback(USBH_HandleTypeDef *phost)
     if (phost == &hUsbHostHS) {
         log_host_tx_pending = 0U;
         g_log_host_link_diag.ready_completed++;
+        comm_task_notify();
     }
 }
 
 uint8_t usb_buffer[512] __attribute__((aligned(4)));
+#define USB_RX_REQUEST_TARGET_SIZE 256U
 #define USB_RX_TIMESTAMP_BUFFER_SIZE (sizeof(usb_buffer) * 10U)
 static uint8_t usb_rx_timestamp_buffer[USB_RX_TIMESTAMP_BUFFER_SIZE];
 extern USBH_HandleTypeDef hUsbHostHS;
@@ -64,6 +67,7 @@ volatile uint32_t usb_rx_request_size_invalid;
 static volatile uint8_t usb_rx_pending;
 static volatile uint8_t usb_rx_ready;
 static volatile uint16_t usb_rx_len;
+static uint16_t usb_rx_requested_len;
 static uint8_t usb_rx_waiting_for_ring;
 static uint8_t usb_rx_line_start = 1U;
 static uint8_t usb_rx_formatted_line_start;
@@ -300,6 +304,24 @@ static void diagnostic_observe_rx(const uint8_t *data, uint16_t len)
     g_usb_rx_diag.line_bytes_pending = diagnostic_line_bytes;
 }
 
+static uint8_t usb_rx_get_received_length(USBH_HandleTypeDef *phost, uint16_t requested,
+                                          uint16_t *received)
+{
+    if (phost->pActiveClass == NULL || phost->pActiveClass->pData == NULL ||
+        requested == 0U || requested > sizeof(usb_buffer))
+        return 0U;
+
+    const CDC_HandleTypeDef *cdc = (const CDC_HandleTypeDef *)phost->pActiveClass->pData;
+    uint32_t remaining = cdc->RxDataLength;
+    uint16_t last_packet = USBH_CDC_GetLastReceivedDataSize(phost);
+    if (remaining > requested || last_packet > remaining)
+        return 0U;
+
+    /* ST 已从剩余长度扣去中间的满包，回调时最后一包还未扣除。 */
+    *received = (uint16_t)(requested - remaining + last_packet);
+    return 1U;
+}
+
 void USBH_CDC_ReceiveCallback(USBH_HandleTypeDef *phost)
 {
     uint16_t rx_len;
@@ -313,15 +335,20 @@ void USBH_CDC_ReceiveCallback(USBH_HandleTypeDef *phost)
     /* 包括握手控制帧和零长度包，记录所有接收完成回调。 */
     g_usb_rx_timeout_diag.callback_count++;
     g_usb_rx_timeout_diag.last_callback_tick = HAL_GetTick();
-    rx_len = USBH_CDC_GetLastReceivedDataSize(phost);
+    if (!usb_rx_get_received_length(phost, usb_rx_requested_len, &rx_len)) {
+        g_usb_rx_diag.oversize_callback++;
+        usb_rx_last_packet_len = 0U;
+        usb_rx_pending = 0U;
+        comm_task_notify();
+        return;
+    }
     {
         size_t filtered;
         uint32_t discarded_before = log_host_parser.discarded;
-        uint16_t input_len = rx_len > sizeof(usb_buffer) ? sizeof(usb_buffer) : rx_len;
-        filtered = LogLinkFilter(&log_host_parser, usb_buffer, input_len,
+        filtered = LogLinkFilter(&log_host_parser, usb_buffer, rx_len,
             log_host_filtered, &g_log_host_ack_received, log_host_on_frame);
         g_log_host_link_diag.discarded_before_ready += log_host_parser.discarded - discarded_before;
-        /* 当前接收请求为 64 字节，暂存前缀最多追加 15 字节，512 字节足够。 */
+        /* FS 每次最多接收 256 字节，过滤器最多再补入暂存的 15 字节。 */
         if (filtered <= sizeof(usb_buffer)) {
             memcpy(usb_buffer, log_host_filtered, filtered);
             rx_len = (uint16_t)filtered;
@@ -338,8 +365,7 @@ void USBH_CDC_ReceiveCallback(USBH_HandleTypeDef *phost)
         g_usb_rx_diag.last_callback_tick = now;
         g_usb_rx_diag.raw_bytes += rx_len;
         diagnostic_ready_tick = now;
-        if (rx_len > sizeof(usb_buffer)) g_usb_rx_diag.oversize_callback++;
-        diagnostic_observe_rx(usb_buffer, (uint16_t)((rx_len > sizeof(usb_buffer)) ? sizeof(usb_buffer) : rx_len));
+        diagnostic_observe_rx(usb_buffer, rx_len);
         usb_rx_len = rx_len;
         usb_rx_ready = 1U;
     }
@@ -349,6 +375,8 @@ void USBH_CDC_ReceiveCallback(USBH_HandleTypeDef *phost)
     }
 
     usb_rx_pending = 0U;
+    /* CDC completion runs in the USB Host task after the HCD interrupt. */
+    comm_task_notify();
 }
 
 /* 只清理本次连接的暂存状态，已进入记录环形缓存的数据继续由写卡任务处理。 */
@@ -367,6 +395,7 @@ static void usb_recovery_reset_session(void)
     usb_rx_pending = 0U;
     usb_rx_ready = 0U;
     usb_rx_len = 0U;
+    usb_rx_requested_len = 0U;
     usb_rx_formatted_ready = 0U;
     usb_rx_timestamp_len = 0U;
     usb_rx_line_start = 1U;
@@ -685,6 +714,9 @@ void usb_comm_process(void)
             if (cdc_handle != NULL)
             {
                 rx_request_len = cdc_handle->DataItf.InEpSize;
+                /* ST 每次提交一个端点满包长度，按满包倍数设置请求。 */
+                if (rx_request_len != 0U && rx_request_len <= USB_RX_REQUEST_TARGET_SIZE)
+                    rx_request_len = USB_RX_REQUEST_TARGET_SIZE - USB_RX_REQUEST_TARGET_SIZE % rx_request_len;
             }
         }
 
@@ -709,6 +741,7 @@ void usb_comm_process(void)
                 g_usb_rx_timeout_diag.request_count++;
 
                 /* 提交前先标记，避免完成回调清零后又被覆盖。 */
+                usb_rx_requested_len = (uint16_t)rx_request_len;
                 usb_rx_pending = 1U;
                 receive_status = USBH_CDC_Receive(&hUsbHostHS, usb_buffer, rx_request_len);
 
@@ -749,6 +782,7 @@ void usb_comm_process(void)
         log_host_parser.used = 0U;
         usb_rx_pending = 0U;
         usb_rx_ready = 0U;
+        usb_rx_requested_len = 0U;
         usb_rx_formatted_ready = 0U;
         usb_rx_line_start = 1U;
         usb_rx_waiting_for_ring = 0U;

@@ -26,6 +26,7 @@
 
 /* USER CODE BEGIN Includes */
 #include "control_def.h"
+#include "comm_task.h"
 /* USER CODE END Includes */
 
 /* USER CODE BEGIN PV */
@@ -115,6 +116,9 @@ static void USBH_UserProcess  (USBH_HandleTypeDef *phost, uint8_t id)
   default:
   break;
   }
+#if COMM_INTERFACE == COMM_INTERFACE_USB
+  comm_task_notify();
+#endif
   /* USER CODE END CALL_BACK_1 */
 }
 
