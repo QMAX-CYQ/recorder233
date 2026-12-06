@@ -49,6 +49,9 @@ namespace RecorderViewer
         }
     }
 
+    [Flags]
+    internal enum LogLevel { Error = 1, Warning = 2, Info = 4, All = Error | Warning | Info }
+
     internal sealed class LogData
     {
         private const string Prefix = @"^(?:(?<clock>[0-9]{4}-[0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]+) )?WAVE,";
@@ -56,8 +59,13 @@ namespace RecorderViewer
         private static readonly Regex Wave = new Regex(Prefix +
             @"([0-9]+),([0-9]+),([^,]+),([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$");
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+        private static readonly Regex LevelTag = new Regex(
+            @"^\s*(?:(?:[0-9]{4}-[0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]+)\s+)?(?<level>ERROR|WARN(?:ING)?|INFO):",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        internal string[] SourcePaths;
         internal readonly List<Sample> Samples = new List<Sample>();
+        internal readonly List<SnapshotRecord> Snapshots = new List<SnapshotRecord>();
         internal readonly List<Channel> Channels = new List<Channel>();
         internal readonly List<Recording> Recordings = new List<Recording>();
         internal string Ordinary;
@@ -66,68 +74,71 @@ namespace RecorderViewer
         internal long ClockOrigin;
         internal bool HasClock;
 
-        internal static LogData Read(string path)
+        internal static LogData Read(params string[] paths)
         {
-            var result = new LogData();
+            var inputs = LogInput.Order(paths);
+            var result = new LogData { SourcePaths = inputs.Select(input => input.Path).ToArray() };
             var channels = new Dictionary<string, Channel>(StringComparer.Ordinal);
-            var stamps = new Dictionary<string, long?>(StringComparer.Ordinal);
+            var stamps = new Dictionary<Tuple<DateTime, string>, long?>();
             var ordinary = new StringBuilder();
             Recording recording = null;
-            var modified = File.GetLastWriteTime(path);
-            using (var reader = new StreamReader(path, Encoding.UTF8, true))
+            foreach (var source in LogInput.Lines(inputs))
             {
-                string line;
-                while ((line = reader.ReadLine()) != null)
+                var line = source.Text;
+                Match match = Wave.Match(line);
+                uint tick, sequence;
+                double value;
+                if (!match.Success ||
+                    !uint.TryParse(match.Groups[1].Value, out tick) ||
+                    !uint.TryParse(match.Groups[2].Value, out sequence) ||
+                    !double.TryParse(match.Groups[4].Value, NumberStyles.Float, Invariant, out value) ||
+                    double.IsInfinity(value) || double.IsNaN(value))
                 {
-                    Match match = Wave.Match(line);
-                    uint tick, sequence;
-                    double value;
-                    if (!match.Success ||
-                        !uint.TryParse(match.Groups[1].Value, out tick) ||
-                        !uint.TryParse(match.Groups[2].Value, out sequence) ||
-                        !double.TryParse(match.Groups[4].Value, NumberStyles.Float, Invariant, out value) ||
-                        double.IsInfinity(value) || double.IsNaN(value))
-                    {
-                        if (WaveStart.IsMatch(line)) result.InvalidWaveCount++;
-                        if (result.OrdinaryCount > 0) ordinary.AppendLine();
-                        ordinary.Append(line);
-                        result.OrdinaryCount++;
-                        continue;
-                    }
-                    if (recording == null || tick < recording.LastTick)
-                    {
-                        recording = new Recording { Id = result.Recordings.Count + 1, FirstTick = tick };
-                        result.Recordings.Add(recording);
-                    }
-                    recording.LastTick = tick;
-                    var stamp = match.Groups["clock"].Value;
+                    if (WaveStart.IsMatch(line)) result.InvalidWaveCount++;
+                    if (result.OrdinaryCount > 0) ordinary.AppendLine();
+                    ordinary.Append(line);
+                    var snapshot = SnapshotRecord.Read(line);
+                    if (snapshot != null) result.Snapshots.Add(snapshot);
+                    result.OrdinaryCount++;
+                    continue;
+                }
+                if (recording == null || tick < recording.LastTick)
+                {
+                    recording = new Recording { Id = result.Recordings.Count + 1, FirstTick = tick };
+                    result.Recordings.Add(recording);
+                }
+                recording.LastTick = tick;
+                var stamp = match.Groups["clock"].Value;
+                if (stamp.Length == 13)
+                {
+                    var key = Tuple.Create(source.Modified, stamp);
                     long? second;
-                    if (!stamps.TryGetValue(stamp, out second))
+                    if (!stamps.TryGetValue(key, out second))
                     {
-                        second = ReadClockSecond(stamp, modified);
-                        stamps.Add(stamp, second);
+                        second = ReadClockSecond(stamp, source.Modified);
+                        stamps.Add(key, second);
                     }
                     if (second.HasValue) recording.Offsets.Add(second.Value + 500 - tick);
-
-                    var name = match.Groups[3].Value;
-                    Channel channel;
-                    if (!channels.TryGetValue(name, out channel))
-                    {
-                        channel = new Channel { Id = channels.Count, Name = name };
-                        channels.Add(name, channel);
-                        result.Channels.Add(channel);
-                    }
-                    List<Sample> segment;
-                    if (!channel.Segments.TryGetValue(recording.Id, out segment))
-                    {
-                        segment = new List<Sample>();
-                        channel.Segments.Add(recording.Id, segment);
-                    }
-                    var sample = new Sample { RecordingId = recording.Id, Tick = tick, Sequence = sequence,
-                        Channel = name, RawValue = match.Groups[4].Value, Value = value };
-                    segment.Add(sample);
-                    result.Samples.Add(sample);
                 }
+
+                var name = match.Groups[3].Value;
+                Channel channel;
+                if (!channels.TryGetValue(name, out channel))
+                {
+                    channel = new Channel { Id = channels.Count, Name = name };
+                    channels.Add(name, channel);
+                    result.Channels.Add(channel);
+                }
+                List<Sample> segment;
+                if (!channel.Segments.TryGetValue(recording.Id, out segment))
+                {
+                    segment = new List<Sample>();
+                    channel.Segments.Add(recording.Id, segment);
+                }
+                var sample = new Sample { RecordingId = recording.Id, Tick = tick, Sequence = sequence,
+                    Channel = name, RawValue = match.Groups[4].Value, Value = value };
+                segment.Add(sample);
+                result.Samples.Add(sample);
             }
             result.Ordinary = ordinary.ToString();
             foreach (var item in result.Recordings)
@@ -145,6 +156,40 @@ namespace RecorderViewer
                 result.ClockOrigin = first.Anchor.Value + first.FirstTick;
             }
             return result;
+        }
+
+        internal string FilterOrdinary(LogLevel levels, string keyword, out int count)
+        {
+            bool filterLevels = levels != LogLevel.All;
+            bool filterKeyword = !string.IsNullOrEmpty(keyword);
+            if (!filterLevels && !filterKeyword)
+            {
+                count = OrdinaryCount;
+                return Ordinary;
+            }
+            count = 0;
+            if (levels == 0) return "";
+            var matches = new StringBuilder();
+            using (var reader = new StringReader(Ordinary))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (filterKeyword && line.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (filterLevels)
+                    {
+                        var match = LevelTag.Match(line);
+                        if (!match.Success) continue;
+                        string tag = match.Groups["level"].Value;
+                        var level = tag.Equals("ERROR", StringComparison.OrdinalIgnoreCase) ? LogLevel.Error :
+                            tag.Equals("INFO", StringComparison.OrdinalIgnoreCase) ? LogLevel.Info : LogLevel.Warning;
+                        if ((levels & level) == 0) continue;
+                    }
+                    if (count++ > 0) matches.AppendLine();
+                    matches.Append(line);
+                }
+            }
+            return matches.ToString();
         }
 
         private static long? ReadClockSecond(string stamp, DateTime modified)
